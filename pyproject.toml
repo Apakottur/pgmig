@@ -7,22 +7,22 @@ dev = [
   "asyncpg==0.32.0",
   "asyncpg-stubs==0.32.0",
   "coverage-conditional-plugin==0.9.0",
-  "httpx==0.28.1",
+  "httpx==0.29.0",
   "mypy==2.4.1",
-  "prek==0.5.11",
+  "prek==0.6.0",
   "pytest-asyncio==1.5.0",
   "pytest-cov==7.1.0",
   "pytest-mock==3.17.0",
   "pytest==9.2.0",
   "ruff==0.17.6",
-  "shpyx==1.0.3",
+  "shpyx==1.0.4",
   "tenacity==9.2.1",
-  "ty==0.0.107",
+  "ty==1.0.0",
 ]
 docs = [
   #
   "mkdocstrings-python==2.0.11",
-  "zensical==0.1.3",
+  "zensical==0.1.4",
 ]
 
 [project]
