@@ -68,3 +68,15 @@ async def test_matview_index_recreated_over_retyped_column(gen_setup: GenerateSe
             "CREATE UNIQUE INDEX m_val ON public.m USING btree (val)",
         ],
     )
+
+
+async def test_matview_index_storage_parameter_set_in_place(gen_setup: GenerateSetup) -> None:
+    """
+    Matview index differing only in a storage parameter -> ALTER INDEX SET, matview untouched.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE MATERIALIZED VIEW report AS SELECT 1 AS x"],
+        src=["CREATE INDEX report_x_idx ON report (x)"],
+        dst=["CREATE INDEX report_x_idx ON report (x) WITH (fillfactor = 80)"],
+        diff=['ALTER INDEX "public"."report_x_idx" SET (fillfactor = \'80\')'],
+    )

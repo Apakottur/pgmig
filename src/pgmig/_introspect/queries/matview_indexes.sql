@@ -14,6 +14,10 @@ SELECT
     -- A matview index is only ever dropped along with its matview, so nothing consumes them
     -- here; NULL keeps the two index queries a single row shape without the pg_depend lookup.
     NULL::text[] AS index_dependency_columns,
+    -- pg_class.reloptions (key=value storage parameters): indexes differing only in these are
+    -- altered in place (ALTER INDEX ... SET/RESET), which a partitioned-parent index rejects.
+    ic.reloptions AS index_options,
+    FALSE AS index_is_partitioned,
     obj_description(i.indexrelid, 'pg_class') AS index_comment
 FROM
     pg_index i

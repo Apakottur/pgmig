@@ -100,6 +100,11 @@ class Index:
     # removed column can be recognized. Covers expression and WHERE-predicate columns,
     # which the index key alone does not carry.
     dependency_columns: frozenset[str]
+    # pg_class.reloptions as sorted key=value strings (fastupdate, fillfactor, ...), and
+    # `definition` without its WITH (...) clause: two same-named indexes equal there but for
+    # their options are altered in place rather than dropped and recreated.
+    options: tuple[str, ...]
+    definition_without_options: str
     comment: str | None
 
 
