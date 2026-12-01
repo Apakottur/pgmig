@@ -322,3 +322,103 @@ async def test_index_drop_skipped_when_predicate_column_dropped(gen_setup: Gener
         dst=[],
         diff=['ALTER TABLE "public"."person" DROP COLUMN "email"'],
     )
+
+
+async def test_index_storage_parameter_set_in_place(gen_setup: GenerateSetup) -> None:
+    """
+    Only a storage parameter added -> ALTER INDEX SET, not DROP + CREATE.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE person (tags text[])"],
+        src=["CREATE INDEX person_tags_idx ON person USING gin (tags)"],
+        dst=["CREATE INDEX person_tags_idx ON person USING gin (tags) WITH (fastupdate = off)"],
+        diff=['ALTER INDEX "public"."person_tags_idx" SET (fastupdate = \'off\')'],
+    )
+
+
+async def test_index_storage_parameter_changed_in_place(gen_setup: GenerateSetup) -> None:
+    """
+    Storage parameter values changed -> one ALTER INDEX SET carrying every changed key.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE person (tags text[])"],
+        src=[
+            "CREATE INDEX person_tags_idx ON person USING gin (tags) WITH (fastupdate = off, gin_pending_list_limit = 128)"
+        ],
+        dst=[
+            "CREATE INDEX person_tags_idx ON person USING gin (tags) WITH (fastupdate = on, gin_pending_list_limit = 256)"
+        ],
+        diff=["ALTER INDEX \"public\".\"person_tags_idx\" SET (fastupdate = 'on', gin_pending_list_limit = '256')"],
+    )
+
+
+async def test_index_storage_parameter_reset_in_place(gen_setup: GenerateSetup) -> None:
+    """
+    Storage parameters removed (and one kept but changed) -> ALTER INDEX RESET, then SET.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE person (name text)"],
+        src=["CREATE INDEX person_name_idx ON person (name) WITH (fillfactor = 70, deduplicate_items = off)"],
+        dst=["CREATE INDEX person_name_idx ON person (name) WITH (fillfactor = 80)"],
+        diff=[
+            'ALTER INDEX "public"."person_name_idx" RESET (deduplicate_items)',
+            'ALTER INDEX "public"."person_name_idx" SET (fillfactor = \'80\')',
+        ],
+    )
+
+
+async def test_index_storage_parameter_with_other_change_recreated(gen_setup: GenerateSetup) -> None:
+    """
+    Storage parameter changed alongside the index key -> still DROP + CREATE.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE person (name text, email text)"],
+        src=["CREATE INDEX person_idx ON person (name) WITH (fillfactor = 70)"],
+        dst=["CREATE INDEX person_idx ON person (email) WITH (fillfactor = 80)"],
+        diff=[
+            'DROP INDEX "public"."person_idx"',
+            "CREATE INDEX person_idx ON public.person USING btree (email) WITH (fillfactor='80')",
+        ],
+    )
+
+
+async def test_index_brin_pages_per_range_recreated(gen_setup: GenerateSetup) -> None:
+    """
+    BRIN pages_per_range only takes effect at build time -> DROP + CREATE, not ALTER.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE event (at timestamptz)"],
+        src=["CREATE INDEX event_at_idx ON event USING brin (at) WITH (pages_per_range = 32)"],
+        dst=["CREATE INDEX event_at_idx ON event USING brin (at) WITH (pages_per_range = 64)"],
+        diff=[
+            'DROP INDEX "public"."event_at_idx"',
+            "CREATE INDEX event_at_idx ON public.event USING brin (at) WITH (pages_per_range='64')",
+        ],
+    )
+
+
+async def test_index_storage_parameter_on_partitioned_table_recreated(gen_setup: GenerateSetup) -> None:
+    """
+    Partitioned-parent index: Postgres rejects ALTER INDEX SET on it -> DROP + CREATE.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE m (id int, at date) PARTITION BY RANGE (at)"],
+        src=["CREATE INDEX m_id_idx ON m (id)"],
+        dst=["CREATE INDEX m_id_idx ON m (id) WITH (fillfactor = 80)"],
+        diff=[
+            'DROP INDEX "public"."m_id_idx"',
+            "CREATE INDEX m_id_idx ON public.m USING btree (id) WITH (fillfactor='80')",
+        ],
+    )
+
+
+async def test_index_storage_parameter_removed_in_place(gen_setup: GenerateSetup) -> None:
+    """
+    Every storage parameter removed -> ALTER INDEX RESET only.
+    """
+    await gen_setup.assert_diff(
+        both=["CREATE TABLE person (tags text[])"],
+        src=["CREATE INDEX person_tags_idx ON person USING gin (tags) WITH (fastupdate = off)"],
+        dst=["CREATE INDEX person_tags_idx ON person USING gin (tags)"],
+        diff=['ALTER INDEX "public"."person_tags_idx" RESET (fastupdate)'],
+    )
