@@ -14,6 +14,8 @@ def _fk(name: str, definition: str) -> Constraint:
         comment=None,
         deferrable=False,
         deferred=False,
+        referenced_table=None,
+        referenced_index=None,
     )
 
 

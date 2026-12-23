@@ -550,9 +550,10 @@ def generate() -> Iterator[Statement]:
     # explicit DROP of each subtree root is emitted first. A root nested inside another
     # recreated subtree is not dropped explicitly -- its ancestor's DROP already cascades to it.
     #
-    # NOTE: this recreate deletes data and, if another table's foreign key references the
-    # subtree, its plain DROP TABLE fails loudly at apply rather than silently cascading. A
-    # planned safety-level flag may later refuse or gate this path; when it lands, revisit this.
+    # NOTE: this recreate deletes data. A foreign key referencing the subtree is dropped first
+    # and re-added last (see constraints.generate_foreign_keys), where it fails if the
+    # referencing table still has rows. A planned safety-level flag may later refuse or gate
+    # this path; when it lands, revisit this.
     recreate_drops: list[str] = []
     removed = context().repartitioned_tables
     # Explicit DROP for each subtree top -- a removed table whose parent is not itself

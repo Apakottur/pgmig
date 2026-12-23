@@ -34,3 +34,13 @@ In the library, pass `driver="asyncpg"` to `generate` / `agenerate`. The default
 ## Which driver is fastest?
 
 psycopg, the default. Internal benchmarks showed it about 10% faster than asyncpg.
+
+## Why does the migration drop and re-add a foreign key that didn't change?
+
+Postgres ties each foreign key to one specific unique index on the referenced table, and refuses to drop that
+index while the foreign key exists, even if another index could take over. When a migration removes that index
+(or recreates it, or the whole referenced table), pgmig drops the foreign key first and re-adds it at the end.
+
+Re-adding it checks every row of the referencing table and blocks writes to both tables while it runs. The
+foreign key isn't enforced in between, so if you don't run the migration in a single transaction (for example
+with `--index-concurrently`), invalid rows written in that window make the re-add fail.

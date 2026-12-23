@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator
 
+from pgmig._diff._context import context
 from pgmig._diff._core import (
     Phase,
     RenameDiff,
@@ -7,10 +8,13 @@ from pgmig._diff._core import (
     ctx_iter_table_pairs,
     diff_child_comment_statements,
     diff_renamable,
+    match_renamable,
     removed_columns,
     without_column_removal_cascades,
 )
-from pgmig._models import Constraint
+from pgmig._diff.indexes import removed_index_names
+from pgmig._keys import IndexKey, RelationKey
+from pgmig._models import Constraint, Table
 from pgmig._sql import ident, qualified
 
 # pg_get_constraintdef renders a not-validated check/foreign key with this trailing suffix.
@@ -176,6 +180,90 @@ def _blocks_column_removal(constraint: Constraint, removed: frozenset[str]) -> b
     )
 
 
+def _split_column_removals(src_table: Table | None, dst_table: Table) -> tuple[set[str], dict[str, Constraint]]:
+    """
+    Split off the source constraints this run's column removals take care of: returns the names
+    of those that block a removal (and must be dropped before it), and the constraints still in
+    place after the removals. The ones in neither cascade away with their column.
+    """
+    removed = removed_columns(src_table, dst_table)
+    constraints = src_table.constraint_by_name if src_table else {}
+    blocking = {name for name, con in constraints.items() if _blocks_column_removal(con, removed)}
+    remaining = without_column_removal_cascades(
+        {name: con for name, con in constraints.items() if name not in blocking}, removed
+    )
+    return blocking, remaining
+
+
+def _removed_key_names(src_table: Table, dst_table: Table) -> set[str]:
+    """
+    The source table's primary key and unique constraints this run removes: dropped (possibly
+    to be re-added under the same name), or cascaded away by a column removal. Mirrors `generate`.
+    """
+    _blocking, remaining = _split_column_removals(src_table, dst_table)
+    dropped = match_renamable(remaining, dst_table.constraint_by_name, key=lambda con: con.definition).dropped
+    return {
+        name
+        for name, con in src_table.constraint_by_name.items()
+        if con.contype in ("p", "u") and (name not in remaining or name in dropped)
+    }
+
+
+def _tables_losing_storage() -> set[RelationKey]:
+    """
+    The source tables this run drops (possibly to be recreated), plus every partitioned table
+    above one of them: a foreign key to a partitioned table also depends on each partition.
+    """
+    src_map = {
+        RelationKey(schema_name, table_name): table
+        for schema_name, schema in context().source.schema_by_name.items()
+        for table_name, table in schema.table_by_name.items()
+    }
+    surviving = {
+        RelationKey(schema_name, table_name)
+        for schema_name, table_name, src_table, dst_table in ctx_iter_table_pairs()
+        if src_table is not None and dst_table is not None
+    }
+    losing: set[RelationKey] = set()
+    for key in src_map.keys() - surviving:
+        current: RelationKey | None = key
+        while current is not None and current not in losing:
+            losing.add(current)
+            current = src_map[current].partition_parent if current in src_map else None
+    return losing
+
+
+def _foreign_keys_losing_index() -> dict[RelationKey, set[str]]:
+    """
+    The source foreign keys, by owning table, whose referenced unique index (or table) goes away
+    this run.
+
+    Postgres ties a foreign key to one specific index and refuses to drop that index while the
+    foreign key exists, even if another index could serve it. The definition does not name the
+    index, so an unchanged definition does not mean the foreign key can stay. A renamed or
+    altered-in-place index is still the same index and does not count.
+    """
+    removed_indexes: set[IndexKey] = set()
+    for schema_name, _table_name, src_table, dst_table in ctx_iter_table_pairs():
+        # The indexes of a dropped table are covered by _tables_losing_storage.
+        if src_table is not None and dst_table is not None:
+            names = removed_index_names(schema_name, src_table, dst_table) | _removed_key_names(src_table, dst_table)
+            removed_indexes |= {IndexKey(schema_name, name) for name in names}
+
+    removed_tables = _tables_losing_storage()
+    # Read off the source directly: a foreign key between two repartitioned tables needs the
+    # explicit drop too, as the referenced table may be dropped before the referencing one.
+    return {
+        RelationKey(schema_name, table_name): {
+            name
+            for name, fk in table.foreign_key_by_name.items()
+            if fk.referenced_index in removed_indexes or fk.referenced_table in removed_tables
+        }
+        for schema_name, schema in sorted(context().source.schema_by_name.items())
+        for table_name, table in sorted(schema.table_by_name.items())
+    }
+
+
 def generate() -> Iterator[Statement]:
     """
     Generate the migration SQL of primary key, unique, check, and exclusion constraints
@@ -186,20 +274,15 @@ def generate() -> Iterator[Statement]:
         if dst_table is None:
             continue
 
-        removed = removed_columns(src_table, dst_table)
-        all_src_constraints = src_table.constraint_by_name if src_table else {}
         # A constraint Postgres would refuse to cascade is dropped before the column removal
         # it blocks. Both it and the constraints that do cascade away are then out of the
         # ordinary diff below, which re-adds whichever the target still declares.
-        blocking = {name for name, con in all_src_constraints.items() if _blocks_column_removal(con, removed)}
+        blocking, src_constraints = _split_column_removals(src_table, dst_table)
         for name in sorted(blocking):
             yield Statement(
                 Phase.CONSTRAINT_DROP_EARLY,
                 f"ALTER TABLE {qualified(schema_name, table_name)} DROP CONSTRAINT {ident(name)};",
             )
-        src_constraints = without_column_removal_cascades(
-            {name: con for name, con in all_src_constraints.items() if name not in blocking}, removed
-        )
         dst_constraints = dst_table.constraint_by_name
         (drops, renames, adds, recreated, renamed_from), _alters, validations = _diff_constraints(
             schema_name=schema_name,
@@ -230,8 +313,23 @@ def generate_foreign_keys() -> Iterator[Statement]:
     referenced objects are dropped; adds (with renames) after referenced tables and
     their keys exist.
     """
+    # A foreign key losing its index is dropped up front, then treated as absent from the source
+    # so that the ordinary diff re-adds it (rather than renaming or altering it in place).
+    losing_index = _foreign_keys_losing_index()
+    for table_key, names in losing_index.items():
+        for name in sorted(names):
+            yield Statement(
+                Phase.FOREIGN_KEY_DROP,
+                f"ALTER TABLE {qualified(table_key.schema, table_key.name)} DROP CONSTRAINT {ident(name)};",
+            )
+
     for schema_name, table_name, src_table, dst_table in ctx_iter_table_pairs():
-        src_fks = src_table.foreign_key_by_name if src_table else {}
+        already_dropped = losing_index.get(RelationKey(schema_name, table_name), set())
+        src_fks = {
+            name: fk
+            for name, fk in (src_table.foreign_key_by_name if src_table else {}).items()
+            if name not in already_dropped
+        }
         # Table dropped: its foreign keys must still be dropped explicitly, in the
         # FOREIGN_KEY_DROP phase (before any DROP TABLE), so a referenced table can be
         # dropped even while its referencing table's constraint has not yet cascaded away.

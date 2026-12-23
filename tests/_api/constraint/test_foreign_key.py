@@ -349,3 +349,266 @@ async def test_foreign_key_add_not_valid(gen_setup: GenerateSetup) -> None:
             "FOREIGN KEY (team_id) REFERENCES public.team(id) NOT VALID"
         ],
     )
+
+
+# A parent table whose id is covered by both a unique index and a primary key. Postgres ties a
+# foreign key on id to the index created first, i.e. to the unique index.
+_PARENT = "CREATE TABLE parent (id bigint NOT NULL, x integer)"
+_PARENT_UNIQUE_INDEX = "CREATE UNIQUE INDEX parent_id_key ON parent (id)"
+_PARENT_PKEY = "ALTER TABLE parent ADD CONSTRAINT parent_pkey PRIMARY KEY (id)"
+_CHILD = "CREATE TABLE child (parent_id bigint)"
+_CHILD_FK = "ALTER TABLE child ADD CONSTRAINT child_fk FOREIGN KEY (parent_id) REFERENCES parent (id)"
+
+_DROP_CHILD_FK = 'ALTER TABLE "public"."child" DROP CONSTRAINT "child_fk"'
+_ADD_CHILD_FK = (
+    'ALTER TABLE "public"."child" ADD CONSTRAINT "child_fk" FOREIGN KEY (parent_id) REFERENCES public.parent(id)'
+)
+
+
+@pytest.mark.parametrize("index_concurrently", [False, True])
+async def test_foreign_key_recreated_around_index_drop(gen_setup: GenerateSetup, *, index_concurrently: bool) -> None:
+    """
+    The unique index a foreign key relies on is dropped -> the foreign key is dropped before it
+    and re-added after, moving to the primary key. Its comment comes back too.
+    """
+    comment = "COMMENT ON CONSTRAINT child_fk ON child IS 'note'"
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _PARENT_PKEY, _CHILD, _CHILD_FK, comment],
+        dst=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK, comment],
+        diff=[
+            _DROP_CHILD_FK,
+            f'DROP INDEX {"CONCURRENTLY " if index_concurrently else ""}"public"."parent_id_key"',
+            _ADD_CHILD_FK,
+            'COMMENT ON CONSTRAINT "child_fk" ON "public"."child" IS \'note\'',
+        ],
+        index_concurrently=index_concurrently,
+        # A multi-statement execute is an implicit transaction, which CONCURRENTLY rejects.
+        apply=not index_concurrently,
+    )
+
+
+async def test_foreign_key_recreated_around_unique_constraint_drop(gen_setup: GenerateSetup) -> None:
+    """
+    The unique constraint a foreign key relies on is dropped -> the foreign key is recreated.
+    """
+    unique = "ALTER TABLE parent ADD CONSTRAINT parent_id_key UNIQUE (id)"
+    await gen_setup.assert_diff(
+        src=[_PARENT, unique, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[_DROP_CHILD_FK, 'ALTER TABLE "public"."parent" DROP CONSTRAINT "parent_id_key"', _ADD_CHILD_FK],
+    )
+
+
+async def test_foreign_key_recreated_around_index_redefinition(gen_setup: GenerateSetup) -> None:
+    """
+    The index a foreign key relies on is dropped and recreated under its own name -> the
+    foreign key is recreated around both.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        dst=[_PARENT, f"{_PARENT_UNIQUE_INDEX} INCLUDE (x)", _CHILD, _CHILD_FK],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP INDEX "public"."parent_id_key"',
+            "CREATE UNIQUE INDEX parent_id_key ON public.parent USING btree (id) INCLUDE (x)",
+            _ADD_CHILD_FK,
+        ],
+    )
+
+
+async def test_foreign_key_recreated_when_primary_key_replaces_index(gen_setup: GenerateSetup) -> None:
+    """
+    The index a foreign key relies on gives way to a new primary key -> the foreign key is
+    re-added only once the primary key exists.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP INDEX "public"."parent_id_key"',
+            'ALTER TABLE "public"."parent" ADD CONSTRAINT "parent_pkey" PRIMARY KEY (id)',
+            _ADD_CHILD_FK,
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "unique",
+    [
+        f"{_PARENT_UNIQUE_INDEX} INCLUDE (x)",
+        "ALTER TABLE parent ADD CONSTRAINT parent_id_key UNIQUE (id) INCLUDE (x)",
+    ],
+    ids=["index", "constraint"],
+)
+async def test_foreign_key_recreated_around_included_column_drop(gen_setup: GenerateSetup, unique: str) -> None:
+    """
+    Dropping a column takes the index a foreign key relies on with it -> the foreign key is
+    dropped before the column is.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, unique, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=["CREATE TABLE parent (id bigint NOT NULL)", _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[_DROP_CHILD_FK, 'ALTER TABLE "public"."parent" DROP COLUMN "x"', _ADD_CHILD_FK],
+    )
+
+
+async def test_foreign_key_renamed_and_index_dropped(gen_setup: GenerateSetup) -> None:
+    """
+    A foreign key renamed in the same migration that drops its index is recreated, not renamed.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK.replace("child_fk", "child_fk_new")],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP INDEX "public"."parent_id_key"',
+            _ADD_CHILD_FK.replace("child_fk", "child_fk_new"),
+        ],
+    )
+
+
+async def test_foreign_key_kept_when_index_renamed(gen_setup: GenerateSetup) -> None:
+    """
+    A rename keeps the index, so the foreign key relying on it is left alone.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_UNIQUE_INDEX.replace("parent_id_key", "parent_id_new"), _CHILD, _CHILD_FK],
+        diff=['ALTER INDEX "public"."parent_id_key" RENAME TO "parent_id_new"'],
+    )
+
+
+async def test_foreign_key_kept_when_index_options_altered(gen_setup: GenerateSetup) -> None:
+    """
+    An in-place storage-parameter change keeps the index, so the foreign key is left alone.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        dst=[_PARENT, f"{_PARENT_UNIQUE_INDEX} WITH (fillfactor = 70)", _CHILD, _CHILD_FK],
+        diff=['ALTER INDEX "public"."parent_id_key" SET (fillfactor = \'70\')'],
+    )
+
+
+async def test_foreign_key_kept_when_other_index_dropped(gen_setup: GenerateSetup) -> None:
+    """
+    Dropping an equivalent index the foreign key does not rely on leaves the foreign key alone.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_PKEY, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=['DROP INDEX "public"."parent_id_key"'],
+    )
+
+
+async def test_foreign_key_relying_on_different_index_is_no_diff(gen_setup: GenerateSetup) -> None:
+    """
+    Which of two equivalent indexes a foreign key relies on is an accident of creation order,
+    not a schema difference.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_UNIQUE_INDEX, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[_PARENT, _PARENT_PKEY, _PARENT_UNIQUE_INDEX, _CHILD, _CHILD_FK],
+        diff=[],
+    )
+
+
+@pytest.mark.parametrize("referenced", ["parent", "parent_0"])
+async def test_foreign_key_recreated_around_partitioned_index_drop(gen_setup: GenerateSetup, referenced: str) -> None:
+    """
+    Dropping a partitioned table's index takes its partitions' indexes with it -> a foreign key
+    to the parent, or directly to a partition, is recreated.
+    """
+    tables = [
+        "CREATE TABLE parent (id bigint NOT NULL) PARTITION BY HASH (id)",
+        "CREATE TABLE parent_0 PARTITION OF parent FOR VALUES WITH (MODULUS 1, REMAINDER 0)",
+    ]
+    foreign_key = _CHILD_FK.replace("parent (id)", f"{referenced} (id)")
+    await gen_setup.assert_diff(
+        src=[*tables, _PARENT_UNIQUE_INDEX, _PARENT_PKEY, _CHILD, foreign_key],
+        dst=[*tables, _PARENT_PKEY, _CHILD, foreign_key],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP INDEX "public"."parent_id_key"',
+            _ADD_CHILD_FK.replace("public.parent(", f"public.{referenced}("),
+        ],
+    )
+
+
+async def test_foreign_key_recreated_around_repartitioned_table(gen_setup: GenerateSetup) -> None:
+    """
+    A referenced table recreated for a partition key change -> the foreign key is recreated.
+    """
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[f"{_PARENT} PARTITION BY HASH (id)", _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP TABLE "public"."parent"',
+            'CREATE TABLE "public"."parent" ("id" bigint NOT NULL, "x" integer) PARTITION BY HASH (id)',
+            'ALTER TABLE "public"."parent" ADD CONSTRAINT "parent_pkey" PRIMARY KEY (id)',
+            _ADD_CHILD_FK,
+        ],
+    )
+
+
+async def test_foreign_key_between_repartitioned_tables(gen_setup: GenerateSetup) -> None:
+    """
+    Both ends of a foreign key are recreated for a partition key change -> the foreign key is
+    dropped explicitly, since the referenced table may be dropped first.
+    """
+    # "pupil" sorts after "parent", so the referenced table's DROP TABLE comes first.
+    child = _CHILD.replace("child", "pupil")
+    foreign_key = _CHILD_FK.replace("TABLE child", "TABLE pupil")
+    await gen_setup.assert_diff(
+        src=[_PARENT, _PARENT_PKEY, child, foreign_key],
+        dst=[
+            f"{_PARENT} PARTITION BY HASH (id)",
+            _PARENT_PKEY,
+            f"{child} PARTITION BY HASH (parent_id)",
+            foreign_key,
+        ],
+        diff=[
+            _DROP_CHILD_FK.replace('"child"', '"pupil"'),
+            'DROP TABLE "public"."parent"',
+            'DROP TABLE "public"."pupil"',
+            'CREATE TABLE "public"."parent" ("id" bigint NOT NULL, "x" integer) PARTITION BY HASH (id)',
+            'CREATE TABLE "public"."pupil" ("parent_id" bigint) PARTITION BY HASH (parent_id)',
+            'ALTER TABLE "public"."parent" ADD CONSTRAINT "parent_pkey" PRIMARY KEY (id)',
+            _ADD_CHILD_FK.replace('"child"', '"pupil"'),
+        ],
+    )
+
+
+async def test_foreign_key_recreated_around_partition_drop(gen_setup: GenerateSetup) -> None:
+    """
+    A foreign key to a partitioned table also depends on its partitions, so dropping one of
+    them recreates the foreign key.
+    """
+    parent = "CREATE TABLE parent (id bigint NOT NULL) PARTITION BY RANGE (id)"
+    partition = "CREATE TABLE parent_0 PARTITION OF parent FOR VALUES FROM (0) TO (10)"
+    await gen_setup.assert_diff(
+        src=[parent, partition, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[parent, _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[_DROP_CHILD_FK, 'DROP TABLE "public"."parent_0"', _ADD_CHILD_FK],
+    )
+
+
+async def test_foreign_key_recreated_around_nested_repartition(gen_setup: GenerateSetup) -> None:
+    """
+    A partition recreated for a partition key change -> a foreign key to the table above it is
+    recreated.
+    """
+    parent = "CREATE TABLE parent (id bigint NOT NULL) PARTITION BY HASH (id)"
+    partition = "CREATE TABLE parent_0 PARTITION OF parent FOR VALUES WITH (MODULUS 1, REMAINDER 0) PARTITION BY"
+    await gen_setup.assert_diff(
+        src=[parent, f"{partition} HASH (id)", _PARENT_PKEY, _CHILD, _CHILD_FK],
+        dst=[parent, f"{partition} RANGE (id)", _PARENT_PKEY, _CHILD, _CHILD_FK],
+        diff=[
+            _DROP_CHILD_FK,
+            'DROP TABLE "public"."parent_0"',
+            'CREATE TABLE "public"."parent_0" PARTITION OF "public"."parent" '
+            "FOR VALUES WITH (modulus 1, remainder 0) PARTITION BY RANGE (id)",
+            _ADD_CHILD_FK,
+        ],
+    )
