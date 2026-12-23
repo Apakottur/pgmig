@@ -25,7 +25,7 @@ id = "check-added-large-files"
 
 [[repos]]
 repo = "https://github.com/streetsidesoftware/cspell-cli"
-rev = "v10.5.0"
+rev = "v10.7.0"
 
 [[repos.hooks]]
 id = "cspell"
@@ -102,7 +102,7 @@ files = '\.sql$'
 ##########
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.17.6"
+rev = "v0.17.8"
 
 [[repos.hooks]]
 id = "ruff-check"
@@ -114,7 +114,7 @@ args = ["--config", "./linters/ruff.toml"]
 
 [[repos]]
 repo = "https://github.com/Apakottur/unref-pre-commit"
-rev = "v0.6.2"
+rev = "v0.9.1"
 
 [[repos.hooks]]
 id = "unref"
