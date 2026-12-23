@@ -1,6 +1,7 @@
 from pgmig._introspect._context import context
 from pgmig._introspect._core import Loader
 from pgmig._introspect._rows import IntrospectionRowWithSchema
+from pgmig._keys import IndexKey, RelationKey
 from pgmig._models import Constraint
 
 
@@ -15,6 +16,10 @@ class _ConstraintRow(IntrospectionRowWithSchema):
     con_dependency_columns: list[str] | None
     con_index_dependency_columns: list[str] | None
     con_comment: str | None
+    con_referenced_table_schema: str | None
+    con_referenced_table_name: str | None
+    con_referenced_index_schema: str | None
+    con_referenced_index_name: str | None
 
 
 class ConstraintsLoader(Loader[_ConstraintRow]):
@@ -39,6 +44,16 @@ class ConstraintsLoader(Loader[_ConstraintRow]):
                 comment=con_row.con_comment,
                 deferrable=con_row.con_deferrable,
                 deferred=con_row.con_deferred,
+                referenced_table=(
+                    RelationKey(con_row.con_referenced_table_schema, con_row.con_referenced_table_name)
+                    if con_row.con_referenced_table_schema is not None and con_row.con_referenced_table_name is not None
+                    else None
+                ),
+                referenced_index=(
+                    IndexKey(con_row.con_referenced_index_schema, con_row.con_referenced_index_name)
+                    if con_row.con_referenced_index_schema is not None and con_row.con_referenced_index_name is not None
+                    else None
+                ),
             )
             table = (
                 context().db_introspection_result.schema_by_name[con_row.schema_name].table_by_name[con_row.table_name]

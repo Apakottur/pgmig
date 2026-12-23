@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 
 from pgmig._errors import PgmigUnsupportedError
-from pgmig._keys import ColumnKey, CompositeTypeKey, DefaultAclKey, EnumKey, FunctionKey, RelationKey
+from pgmig._keys import ColumnKey, CompositeTypeKey, DefaultAclKey, EnumKey, FunctionKey, IndexKey, RelationKey
 from pgmig._sql import ident, literal, qualified
 
 
@@ -224,6 +224,12 @@ class Constraint:
     comment: str | None
     deferrable: bool  # condeferrable: DEFERRABLE
     deferred: bool  # condeferred: DEFERRABLE INITIALLY DEFERRED (implies deferrable)
+    # Foreign keys only: the referenced table, and the unique index on it that Postgres tied the
+    # constraint to (for a partition's index, the topmost index it is attached to). Which of
+    # several equivalent indexes that is depends on creation order, so it is not a schema
+    # difference; it only tells which index the constraint blocks from being dropped.
+    referenced_table: RelationKey | None
+    referenced_index: IndexKey | None
 
     @property
     def is_primary_key(self) -> bool:

@@ -56,11 +56,24 @@ SELECT
                 AND d.refclassid = 'pg_class'::regclass
                 AND d.refobjid = con.conrelid
                 AND d.refobjsubid > 0) AS con_index_dependency_columns,
-        obj_description(con.oid, 'pg_constraint') AS con_comment
+        obj_description(con.oid, 'pg_constraint') AS con_comment,
+    rtn.nspname AS con_referenced_table_schema,
+    rt.relname AS con_referenced_table_name,
+    rin.nspname AS con_referenced_index_schema,
+    ri.relname AS con_referenced_index_name
 FROM
     pg_constraint con
     JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
+    -- The table a foreign key references, and the unique index on it the constraint depends
+    -- on. A partition's index attached to a parent index goes away with that parent index, so
+    -- resolve to the topmost one (pg_partition_root is NULL for an index outside any partition tree).
+    LEFT JOIN pg_class rt ON con.contype = 'f'
+        AND rt.oid = con.confrelid
+    LEFT JOIN pg_namespace rtn ON rtn.oid = rt.relnamespace
+    LEFT JOIN pg_class ri ON con.contype = 'f'
+        AND ri.oid = COALESCE(pg_partition_root (con.conindid), con.conindid)
+    LEFT JOIN pg_namespace rin ON rin.oid = ri.relnamespace
 WHERE
     c.relkind IN ('r', 'p')
     AND con.contype IN ('p', 'u', 'c', 'f', 'x')

@@ -2,7 +2,7 @@ import heapq
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, NamedTuple, Protocol, TypeVar
 
 from pgmig._diff._context import context
 from pgmig._keys import RelationKey
@@ -412,21 +412,23 @@ class RenameDiff(NamedTuple):
     renamed_from: dict[str, str]
 
 
-def diff_renamable(
-    src: dict[str, _Renamable],
-    dst: dict[str, _Renamable],
-    *,
-    key: Callable[[_Renamable], str],
-    render_drop: Callable[[str], str],
-    render_rename: Callable[[str, str], str],
-    render_create: Callable[[str, _Renamable], str],
-) -> RenameDiff:
+class RenameMatch(NamedTuple, Generic[_Renamable]):
     """
-    Diff two name->object mappings whose objects carry a name-independent `key`,
-    detecting renames (same key, different name), into a `RenameDiff`.
+    Result of `match_renamable`: the objects left to drop and create, plus the (old, new) renames.
+    """
 
-    A shared name is a no-op when the keys match; otherwise objects are dropped, renamed
-    (same key across a name change), or created.
+    dropped: dict[str, _Renamable]
+    created: dict[str, _Renamable]
+    renamed: list[tuple[str, str]]
+
+
+def match_renamable(
+    src: dict[str, _Renamable], dst: dict[str, _Renamable], *, key: Callable[[_Renamable], str]
+) -> RenameMatch[_Renamable]:
+    """
+    Pair up two name->object mappings whose objects carry a name-independent `key`. An object
+    survives under a shared name when the keys match, or through a rename (same key, different
+    name); whatever is left is dropped or created.
     """
     src = dict(src)
     dst = dict(dst)
@@ -445,18 +447,39 @@ def diff_renamable(
     for name, item in dst.items():
         dst_by_key.setdefault(key(item), []).append(name)
 
-    renames: list[str] = []
-    renamed_from: dict[str, str] = {}
+    renamed: list[tuple[str, str]] = []
     for shared_key in sorted(src_by_key.keys() & dst_by_key.keys()):
         src_names = sorted(src_by_key[shared_key])
         dst_names = sorted(dst_by_key[shared_key])
         # A shared key with an identical name was removed as a no-op above, so every
         # pair here is a genuine rename. Counts may differ, so pair up to the shorter.
         for old_name, new_name in zip(src_names, dst_names, strict=False):
-            renames.append(render_rename(old_name, new_name))
-            renamed_from[new_name] = old_name
+            renamed.append((old_name, new_name))
             del src[old_name]
             del dst[new_name]
+
+    return RenameMatch(src, dst, renamed)
+
+
+def diff_renamable(
+    src: dict[str, _Renamable],
+    dst: dict[str, _Renamable],
+    *,
+    key: Callable[[_Renamable], str],
+    render_drop: Callable[[str], str],
+    render_rename: Callable[[str, str], str],
+    render_create: Callable[[str, _Renamable], str],
+) -> RenameDiff:
+    """
+    Diff two name->object mappings whose objects carry a name-independent `key`,
+    detecting renames (same key, different name), into a `RenameDiff`.
+
+    A shared name is a no-op when the keys match; otherwise objects are dropped, renamed
+    (same key across a name change), or created.
+    """
+    src, dst, renamed = match_renamable(src, dst, key=key)
+    renames = [render_rename(old_name, new_name) for old_name, new_name in renamed]
+    renamed_from = {new_name: old_name for old_name, new_name in renamed}
 
     # After the no-op and rename passes, a name still in both sides is dropped and
     # recreated (same name, changed definition). A create whose name was vacated by a rename

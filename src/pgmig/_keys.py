@@ -22,6 +22,16 @@ class RelationKey:
 
 
 @dataclass(frozen=True, order=True)
+class IndexKey:
+    """
+    Full identifier of an index within a database. An index backing a constraint shares its name.
+    """
+
+    schema: str
+    name: str
+
+
+@dataclass(frozen=True, order=True)
 class CompositeTypeKey:
     """
     Full identifier of a standalone composite type within a database.
